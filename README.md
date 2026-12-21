@@ -77,6 +77,17 @@ is what makes that checkable. `risk/verify-risk.mjs` in the deployment
 repository reads the real POST body and fails if an identifier appears in it,
 so this cannot quietly regress.
 
+Alongside the data, the tab sends what the data covers. For each profile it
+reads the portal's gene-panel data for the sample: whether the sample was
+profiled, and if so which genes its panel tested, taken from the portal's own
+panel definition. That lets the service tell "tested, nothing found" from
+"never tested" for any panel the portal knows, not only the ones the model was
+trained on. A study without a copy-number profile, or a copy-number request
+that fails, is sent as "not profiled", so the model treats copy number as
+missing instead of reading an empty list as a tumour with no copy-number
+changes. A sample with no mutation data is not scored; the service says why
+and the tab shows that reason.
+
 ## How it attaches
 
 cBioPortal's `custom_tabs` mechanism is JS injection into the portal's own page

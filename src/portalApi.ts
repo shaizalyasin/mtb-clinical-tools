@@ -58,10 +58,47 @@ export interface MinimalClinicalDatum {
     value: string;
 }
 
+/**
+ * What one molecular profile covers for this sample, from the portal's
+ * gene-panel data. `profiled: false` means there is no data for the sample in
+ * this profile, or the study has no such profile, or it could not be read.
+ * `genes` are the genes the sample's panel tested. Profiled with no panel id:
+ * whole exome or genome, so every gene was tested.
+ *
+ * Without this the service cannot tell "no alteration found" from "never
+ * looked": an absent copy-number profile would read as a tumour with no copy-
+ * number changes, and a panel it does not store would read as testing every
+ * gene.
+ */
+export interface ProfileCoverage {
+    profiled: boolean;
+    genePanelId?: string;
+    genes?: string[];
+}
+
+/** A profile left out means it could not be determined; the service then
+ *  falls back to the GENE_PANEL attribute, as before coverage existed. */
+export interface Coverage {
+    mutations?: ProfileCoverage;
+    discrete_cna?: ProfileCoverage;
+}
+
 export interface PatientPayloads {
     clinical_data: MinimalClinicalDatum[];
     mutations: MinimalAlteration[];
     discrete_cna: MinimalAlteration[];
+    coverage: Coverage;
+}
+
+/** As cBioPortal returns it; only genePanelId and profiled are kept. */
+interface GenePanelData {
+    genePanelId?: string;
+    profiled: boolean;
+}
+
+interface GenePanel {
+    genePanelId: string;
+    genes: { hugoGeneSymbol: string }[];
 }
 
 function minimalClinical(items: ClinicalDatum[]): MinimalClinicalDatum[] {
@@ -115,6 +152,70 @@ async function profiles(api: string, studyId: string) {
     };
 }
 
+/**
+ * A panel's gene list is the same for every patient, so it is fetched once per
+ * page. A failed fetch is not cached, so a later patient can retry it.
+ */
+const panelGenes = new Map<string, Promise<string[]>>();
+
+function genesOfPanel(api: string, genePanelId: string): Promise<string[]> {
+    const key = `${api}|${genePanelId}`;
+    let cached = panelGenes.get(key);
+    if (!cached) {
+        cached = json<GenePanel>(
+            `${api}/gene-panels/${encodeURIComponent(genePanelId)}`
+        ).then(panel => panel.genes.map(gene => gene.hugoGeneSymbol));
+        cached.catch(() => panelGenes.delete(key));
+        panelGenes.set(key, cached);
+    }
+    return cached;
+}
+
+/**
+ * Coverage of one profile for one sample. Undefined when the portal could not
+ * say, which the service treats as "not stated" rather than as either answer.
+ */
+async function coverageOf(
+    api: string,
+    profile: MolecularProfile | undefined,
+    sampleId: string
+): Promise<ProfileCoverage | undefined> {
+    if (!profile) {
+        return { profiled: false };
+    }
+    let rows: GenePanelData[];
+    try {
+        rows = await json<GenePanelData[]>(
+            `${api}/molecular-profiles/${encodeURIComponent(
+                profile.molecularProfileId
+            )}/gene-panel-data/fetch`,
+            postBody(sampleId)
+        );
+    } catch {
+        return undefined;
+    }
+    const row = rows[0];
+    if (!row) {
+        return undefined;
+    }
+    if (!row.profiled) {
+        return { profiled: false };
+    }
+    if (!row.genePanelId) {
+        return { profiled: true };
+    }
+    try {
+        return {
+            profiled: true,
+            genePanelId: row.genePanelId,
+            genes: await genesOfPanel(api, row.genePanelId),
+        };
+    } catch {
+        // The service still knows the panels it was trained on by name.
+        return { profiled: true, genePanelId: row.genePanelId };
+    }
+}
+
 export async function fetchPatientPayloads(
     studyId: string,
     patientId: string,
@@ -130,25 +231,33 @@ export async function fetchPatientPayloads(
 
     // Sample-level and patient-level attributes are separate endpoints and the
     // model needs both: cancer type and TMB are per sample, age and sex per
-    // patient.
-    const [sampleClinical, patientClinical] = await Promise.all([
-        json<ClinicalDatum[]>(`${api}/studies/${study}/samples/${sample}/clinical-data`),
-        json<ClinicalDatum[]>(`${api}/studies/${study}/patients/${patient}/clinical-data`),
-    ]);
+    // patient. Coverage comes from the gene-panel data of each profile.
+    const [sampleClinical, patientClinical, mutationCoverage, cnaCoverage] =
+        await Promise.all([
+            json<ClinicalDatum[]>(`${api}/studies/${study}/samples/${sample}/clinical-data`),
+            json<ClinicalDatum[]>(`${api}/studies/${study}/patients/${patient}/clinical-data`),
+            coverageOf(api, mutation, sampleId),
+            coverageOf(api, cna, sampleId),
+        ]);
 
-    // A study may carry no CNA profile at all. That is a missing feature, not
-    // an error, so it must not fail the whole request.
-    const mutations = mutation
-        ? await json<RawAlteration[]>(
-              `${api}/molecular-profiles/${encodeURIComponent(
-                  mutation.molecularProfileId
-              )}/mutations/fetch?projection=DETAILED`,
-              postBody(sampleId)
-          )
-        : [];
+    // Without mutation data the service declines to score and says why, so
+    // there is nothing to fetch. A failed mutation fetch still fails the tab.
+    const mutations =
+        mutation && mutationCoverage?.profiled !== false
+            ? await json<RawAlteration[]>(
+                  `${api}/molecular-profiles/${encodeURIComponent(
+                      mutation.molecularProfileId
+                  )}/mutations/fetch?projection=DETAILED`,
+                  postBody(sampleId)
+              )
+            : [];
 
+    // Copy-number data that is absent, or that could not be read, is sent as
+    // missing. Sending an empty list would tell the model the tumour has no
+    // copy-number changes, which nobody measured.
     let discreteCna: RawAlteration[] = [];
-    if (cna) {
+    let cnaCovered = cnaCoverage;
+    if (cna && cnaCoverage?.profiled !== false) {
         try {
             discreteCna = await json<RawAlteration[]>(
                 `${api}/molecular-profiles/${encodeURIComponent(
@@ -158,15 +267,20 @@ export async function fetchPatientPayloads(
                 postBody(sampleId)
             );
         } catch {
-            discreteCna = [];
+            cnaCovered = { profiled: false };
         }
     }
 
     // Reduced here, not at the call site, so there is exactly one place where
     // portal data can turn into a request body.
+    const coverage: Coverage = {};
+    if (mutationCoverage) coverage.mutations = mutationCoverage;
+    if (cnaCovered) coverage.discrete_cna = cnaCovered;
+
     return {
         clinical_data: minimalClinical([...sampleClinical, ...patientClinical]),
         mutations: minimalAlterations(mutations),
         discrete_cna: minimalAlterations(discreteCna),
+        coverage,
     };
 }

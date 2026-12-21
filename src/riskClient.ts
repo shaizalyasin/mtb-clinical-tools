@@ -69,8 +69,18 @@ async function call<T>(url: string, init?: RequestInit): Promise<T> {
         );
     }
     if (!response.ok) {
+        // A sample the model cannot score comes back as 422 with a plain
+        // sentence saying why. That reason is the message worth showing.
+        let detail: unknown;
+        try {
+            detail = ((await response.json()) as { detail?: unknown }).detail;
+        } catch {
+            detail = undefined;
+        }
         throw new RiskServiceError(
-            `Risk service returned HTTP ${response.status} for ${url}.`
+            typeof detail === 'string'
+                ? `No prognosis for this sample: ${detail}.`
+                : `Risk service returned HTTP ${response.status} for ${url}.`
         );
     }
     return (await response.json()) as T;
